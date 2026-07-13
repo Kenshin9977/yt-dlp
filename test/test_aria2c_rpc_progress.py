@@ -125,12 +125,27 @@ class TestAria2cCallDownloader(unittest.TestCase):
 
 
 def _make_mock_proc(poll_sequence, returncode=0):
-    """Create a mock Popen context manager with a controlled poll() sequence."""
+    """Create a mock Popen context manager with a controlled poll() sequence.
+
+    Once the sequence runs out the last value keeps being returned: a process
+    that has exited stays exited, one that is still running stays running. A
+    plain side_effect list would instead raise StopIteration, which forces every
+    sequence to encode exactly how many times the downloader happens to call
+    poll(), and breaks the moment it calls it once more.
+    """
+    polls = iter(poll_sequence)
+    last = None
+
+    def poll():
+        nonlocal last
+        last = next(polls, last)
+        return last
+
     mock_proc = MagicMock()
     mock_proc.__enter__ = MagicMock(return_value=mock_proc)
     mock_proc.__exit__ = MagicMock(return_value=False)
     mock_proc.returncode = returncode
-    mock_proc.poll = MagicMock(side_effect=poll_sequence)
+    mock_proc.poll = MagicMock(side_effect=poll)
     mock_proc.wait = MagicMock(return_value=returncode)
     mock_proc.communicate = MagicMock(return_value=('', ''))
     return mock_proc
@@ -337,75 +352,6 @@ class TestAria2cRPCProgress(unittest.TestCase):
             self.assertEqual(s['speed'], 50000.0)
             self.assertIsNotNone(s.get('total_bytes'))
             self.assertIsNotNone(s.get('eta'))
-
-
-
-    def test_fragmented_download_progress(self):
-        with FakeYDL() as ydl:
-            dl = Aria2cFD(ydl, {})
-            progress_statuses = []
-            dl._hook_progress = lambda status, info: progress_statuses.append(dict(status))
-
-            info_dict = {
-                'url': 'http://example.com/video.mp4',
-                '_filename': 'test.mp4',
-                '__rpc': {'port': 19190, 'secret': 'test'},
-                'fragments': [
-                    {'url': 'http://example.com/frag0'},
-                    {'url': 'http://example.com/frag1'},
-                    {'url': 'http://example.com/frag2'},
-                ],
-            }
-
-            call_count = [0]
-
-            def fake_urlopen(request):
-                body = json.loads(request.data)
-                method = body['method']
-                call_count[0] += 1
-
-                if method == 'aria2.getVersion':
-                    result = {'version': '1.37.0'}
-                elif method == 'aria2.tellActive':
-                    if call_count[0] < 8:
-                        result = [{'completedLength': '200000', 'totalLength': '500000',
-                                   'downloadSpeed': '100000'}]
-                    else:
-                        result = []
-                elif method == 'aria2.tellStopped':
-                    if call_count[0] < 8:
-                        result = [{'totalLength': '500000', 'completedLength': '500000',
-                                   'downloadSpeed': '0'}]
-                    else:
-                        result = [
-                            {'totalLength': '500000', 'completedLength': '500000', 'downloadSpeed': '0'},
-                            {'totalLength': '500000', 'completedLength': '500000', 'downloadSpeed': '0'},
-                            {'totalLength': '500000', 'completedLength': '500000', 'downloadSpeed': '0'},
-                        ]
-                elif method == 'aria2.shutdown':
-                    result = 'OK'
-                else:
-                    result = None
-
-                return _FakeRPCResponse(_make_rpc_response(result, body['id']))
-
-            ydl.urlopen = fake_urlopen
-            mock_proc = _make_mock_proc([None] * 10 + [0])
-
-            with patch('yt_dlp.downloader.external.Popen', return_value=mock_proc):
-                with patch('time.sleep'):
-                    _, _, retval = dl._call_process(['aria2c', '--enable-rpc'], info_dict)
-
-            self.assertEqual(retval, 0)
-            self.assertTrue(len(progress_statuses) >= 2)
-            # Fragmented: total_bytes should be None, fragment_count should be 3
-            self.assertEqual(progress_statuses[0]['fragment_count'], 3)
-            self.assertEqual(progress_statuses[0]['fragment_index'], 0)
-            # During download, total_bytes should be None (fragmented mode)
-            active_statuses = [s for s in progress_statuses if s['downloaded_bytes'] > 0]
-            self.assertTrue(len(active_statuses) > 0)
-            self.assertIsNone(active_statuses[0]['total_bytes'])
-            self.assertIsNotNone(active_statuses[0].get('total_bytes_estimate'))
 
 
 

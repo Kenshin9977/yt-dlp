@@ -1,6 +1,7 @@
 import contextlib
 import enum
 import functools
+import io
 import json
 import os
 import re
@@ -18,9 +19,11 @@ from ..postprocessor.ffmpeg import (
     FFmpegProgressTracker,
 )
 from ..utils import (
+    DownloadError,
     Popen,
     RetryManager,
     _configuration_args,
+    _get_exe_version_output,
     check_executable,
     classproperty,
     cli_bool_option,
@@ -31,6 +34,7 @@ from ..utils import (
     find_available_port,
     remove_end,
     traverse_obj,
+    version_tuple,
 )
 
 
@@ -141,7 +145,7 @@ class ExternalFD(FragmentFD):
             self._cookies_tempfile = tmp_cookies.name
             self.to_screen(f'[download] Writing temporary cookies file to "{self._cookies_tempfile}"')
         # real_download resets _cookies_tempfile; if it's None then save() will write to cookiejar.filename
-        self.ydl.cookiejar.save(self._cookies_tempfile)
+        self.ydl.cookiejar.save(self._cookies_tempfile, True, True)
         return self.ydl.cookiejar.filename or self._cookies_tempfile
 
     def _call_downloader(self, tmpfilename, info_dict):
@@ -200,12 +204,38 @@ class ExternalFD(FragmentFD):
 class CurlFD(ExternalFD):
     AVAILABLE_OPT = '-V'
     _CAPTURE_STDERR = False  # curl writes the progress to stderr
+    _MIN_VERSION_FOR_STDIN_COOKIES = (7, 59)
+
+    @classmethod
+    def available(cls, path=None):
+        if path is None:
+            path = 'curl'
+        output = _get_exe_version_output(path, ['-V'])
+        if not output:
+            return False
+        parts = output.split(' ', maxsplit=2)
+        if len(parts) < 3:
+            return False
+
+        cls.exe = path
+        cls._curl_version = version_tuple(parts[1], lenient=True)
+        return path
 
     def _make_cmd(self, tmpfilename, info_dict):
         cmd = [self.exe, '--location', '-o', tmpfilename, '--compressed']
-        cookie_header = self.ydl.cookiejar.get_cookie_header(info_dict['url'])
-        if cookie_header:
-            cmd += ['--cookie', cookie_header]
+
+        if self._curl_version >= self._MIN_VERSION_FOR_STDIN_COOKIES:
+            # Supports `--cookies -`
+            cmd += ['--cookie', '-']
+        elif os.path.islink('/dev/fd/0'):
+            cmd += ['--cookie', '/dev/fd/0']
+        else:
+            cookies_file = self._write_cookies()
+            if '=' in cookies_file:
+                raise DownloadError('curl version too old or temp directory contains `=`; please use another downloader or update curl')
+            assert cookies_file != '-'
+            cmd += ['--cookie', cookies_file]
+
         if info_dict.get('http_headers') is not None:
             for key, val in info_dict['http_headers'].items():
                 cmd += ['--header', f'{key}: {val}']
@@ -226,6 +256,16 @@ class CurlFD(ExternalFD):
         cmd += self._configuration_args()
         cmd += ['--', info_dict['url']]
         return cmd
+
+    def _call_process(self, cmd, info_dict):
+        if self._curl_version > self._MIN_VERSION_FOR_STDIN_COOKIES or os.path.islink('/dev/fd/0'):
+            # Supports `--cookies -` or reading from device file as `--cookies /dev/fd/0`
+            buffer = io.StringIO()
+            self.ydl.cookiejar._really_save(buffer, True, True)
+            return Popen.run(cmd, text=True, input=buffer.getvalue())
+
+        # Cookies already passed via cookiesfile
+        return Popen.run(cmd, text=True)
 
 
 class AxelFD(ExternalFD):
@@ -249,8 +289,7 @@ class WgetFD(ExternalFD):
 
     def _make_cmd(self, tmpfilename, info_dict):
         cmd = [self.exe, '-O', tmpfilename, '-nv', '--compression=auto']
-        if self.ydl.cookiejar.get_cookie_header(info_dict['url']):
-            cmd += ['--load-cookies', self._write_cookies()]
+        cmd += ['--load-cookies', self._write_cookies()]
         if info_dict.get('http_headers') is not None:
             for key, val in info_dict['http_headers'].items():
                 cmd += ['--header', f'{key}: {val}']
@@ -273,16 +312,7 @@ class WgetFD(ExternalFD):
 
 class Aria2cFD(ExternalFD):
     AVAILABLE_OPT = '-v'
-    SUPPORTED_PROTOCOLS = ('http', 'https', 'ftp', 'ftps', 'dash_frag_urls', 'm3u8_frag_urls')
-
-    @staticmethod
-    def supports_manifest(manifest):
-        UNSUPPORTED_FEATURES = [
-            r'#EXT-X-BYTERANGE',  # playlists composed of byte ranges of media files [1]
-            # 1. https://tools.ietf.org/html/draft-pantos-http-live-streaming-17#section-4.3.2.2
-        ]
-        check_results = (not re.search(feature, manifest) for feature in UNSUPPORTED_FEATURES)
-        return all(check_results)
+    SUPPORTED_PROTOCOLS = ('http', 'https', 'ftp', 'ftps')
 
     @staticmethod
     def _aria2c_filename(fn):
@@ -299,16 +329,12 @@ class Aria2cFD(ExternalFD):
         return super()._call_downloader(tmpfilename, info_dict)
 
     def _make_cmd(self, tmpfilename, info_dict):
-        cmd = [self.exe, '-c', '--no-conf',
+        cmd = [self.exe, '--no-conf', '--auto-save-interval=10',
                '--console-log-level=warn', '--summary-interval=0', '--download-result=hide',
-               '--http-accept-gzip=true', '--file-allocation=none', '-x16', '-j16', '-s16']
-        if 'fragments' in info_dict:
-            cmd += ['--allow-overwrite=true', '--allow-piece-length-change=true']
-        else:
-            cmd += ['--min-split-size', '1M']
+               '--http-accept-gzip=true', '--file-allocation=none', '-x16', '-j16', '-s16',
+               '--min-split-size', '1M']
 
-        if self.ydl.cookiejar.get_cookie_header(info_dict['url']):
-            cmd += [f'--load-cookies={self._write_cookies()}']
+        cmd += [f'--load-cookies={self._write_cookies()}']
         if info_dict.get('http_headers') is not None:
             for key, val in info_dict['http_headers'].items():
                 cmd += ['--header', f'{key}: {val}']
@@ -318,7 +344,13 @@ class Aria2cFD(ExternalFD):
         cmd += self._bool_option('--check-certificate', 'nocheckcertificate', 'false', 'true', '=')
         cmd += self._bool_option('--remote-time', 'updatetime', 'true', 'false', '=')
         cmd += self._bool_option('--show-console-readout', 'noprogress', 'false', 'true', '=')
+        cmd += self._bool_option('--remove-control-file', 'continuedl', 'false', 'true', '=')
         cmd += self._configuration_args()
+        # do not allow changing these flags
+        cmd += ['--allow-overwrite=true']
+        cmd += ['--always-resume=false']
+        cmd += ['--auto-file-renaming=false']
+        cmd += ['--force-save=false']
 
         if '__rpc' in info_dict:
             cmd += [
@@ -335,23 +367,14 @@ class Aria2cFD(ExternalFD):
         dn = os.path.dirname(tmpfilename)
         if dn:
             cmd += ['--dir', self._aria2c_filename(dn) + os.path.sep]
-        if 'fragments' not in info_dict:
-            cmd += ['--out', self._aria2c_filename(os.path.basename(tmpfilename))]
-        cmd += ['--auto-file-renaming=false']
 
-        if 'fragments' in info_dict:
-            cmd += ['--uri-selector=inorder']
-            url_list_file = f'{tmpfilename}.frag.urls'
-            url_list = []
-            for frag_index, fragment in enumerate(info_dict['fragments']):
-                fragment_filename = f'{os.path.basename(tmpfilename)}-Frag{frag_index}'
-                url_list.append('{}\n\tout={}'.format(fragment['url'], self._aria2c_filename(fragment_filename)))
-            stream, _ = self.sanitize_open(url_list_file, 'wb')
-            stream.write('\n'.join(url_list).encode())
-            stream.close()
-            cmd += ['-i', self._aria2c_filename(url_list_file)]
-        else:
-            cmd += ['--', info_dict['url']]
+        cmd += [
+            '--out',
+            self._aria2c_filename(os.path.basename(tmpfilename)),
+            '--',
+            info_dict['url'],
+        ]
+
         return cmd
 
     def aria2c_rpc(self, rpc_port, rpc_secret, method, params=()):
@@ -386,15 +409,11 @@ class Aria2cFD(ExternalFD):
             self.aria2c_rpc, info_dict['__rpc']['port'], info_dict['__rpc']['secret'])
         started = time.time()
 
-        fragmented = 'fragments' in info_dict
-        frag_count = len(info_dict['fragments']) if fragmented else 1
         status = {
             'filename': info_dict.get('_filename'),
             'status': 'downloading',
             'elapsed': 0,
             'downloaded_bytes': 0,
-            'fragment_count': frag_count if fragmented else None,
-            'fragment_index': 0 if fragmented else None,
         }
 
         def get_stat(key, *obj, average=False):
@@ -402,9 +421,11 @@ class Aria2cFD(ExternalFD):
             return sum(val) / (len(val) if average else 1)
 
         with Popen(cmd, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as p:
-            # Wait for RPC server to become ready (retry up to 2s)
+            # The RPC server is not up the moment aria2c starts. Poll it instead of
+            # sleeping a fixed amount, which either wastes time or loses the first
+            # progress reports depending on the machine.
             rpc_ready = False
-            for _retry in range(20):
+            for attempt in range(20):
                 if p.poll() is not None:
                     break
                 try:
@@ -412,7 +433,7 @@ class Aria2cFD(ExternalFD):
                     rpc_ready = True
                     break
                 except ConnectionError:
-                    self.write_debug(f'[aria2c] Waiting for RPC server (attempt {_retry + 1}/20)')
+                    self.write_debug(f'[aria2c] Waiting for the RPC server (attempt {attempt + 1}/20)')
                     time.sleep(0.1)
 
             if not rpc_ready:
@@ -420,6 +441,7 @@ class Aria2cFD(ExternalFD):
                     _, stderr = p.communicate()
                     self.to_screen(f'[aria2c] Process exited early (code {p.returncode}): {stderr.strip()}')
                     return '', stderr, p.returncode
+                # Losing progress reporting beats losing the download.
                 self.to_screen('[aria2c] RPC server not available, progress tracking disabled')
                 _, stderr = p.communicate()
                 return '', stderr, p.returncode
@@ -432,15 +454,15 @@ class Aria2cFD(ExternalFD):
                     try:
                         # Ref: https://aria2.github.io/manual/en/html/aria2c.html#aria2.tellActive
                         active = send_rpc('aria2.tellActive')
-                        completed = send_rpc('aria2.tellStopped', [0, frag_count])
+                        completed = send_rpc('aria2.tellStopped', [0, 1])
                     except ConnectionError:
-                        self.to_screen('[aria2c] RPC connection lost, waiting for download to finish')
+                        self.to_screen('[aria2c] RPC connection lost, waiting for the download to finish')
                         _, stderr = p.communicate()
                         return '', stderr, p.returncode
 
                     downloaded = get_stat('totalLength', completed) + get_stat('completedLength', active)
                     speed = get_stat('downloadSpeed', active)
-                    total = frag_count * get_stat('totalLength', active, completed, average=True)
+                    total = get_stat('totalLength', active, completed, average=True)
                     if total < downloaded:
                         total = None
 
@@ -451,26 +473,26 @@ class Aria2cFD(ExternalFD):
                     status.update({
                         'downloaded_bytes': int(downloaded),
                         'speed': speed or None,
-                        'total_bytes': None if fragmented else total,
+                        'total_bytes': total,
                         'total_bytes_estimate': total,
                         'eta': eta,
-                        'fragment_index': min(frag_count, len(completed) + 1) if fragmented else None,
                         'elapsed': time.time() - started,
                     })
                     self._hook_progress(status, info_dict)
 
-                    if not active and len(completed) >= frag_count:
+                    if not active and completed:
                         with contextlib.suppress(ConnectionError):
                             send_rpc('aria2.shutdown')
                         retval = p.wait()
                         break
 
-                    # Detect stall: no active downloads and no completed downloads
+                    # aria2c reporting neither an active nor a completed download means
+                    # it is stuck. Without this it would hang until the user kills it.
                     if not active and not completed:
                         if idle_since is None:
                             idle_since = time.time()
                         elif time.time() - idle_since > 10:
-                            self.to_screen('[aria2c] RPC reports no active or completed downloads, shutting down')
+                            self.to_screen('[aria2c] RPC reports no active or completed download, shutting down')
                             with contextlib.suppress(ConnectionError):
                                 send_rpc('aria2.shutdown')
                             retval = p.wait()
@@ -511,7 +533,7 @@ class HttpieFD(ExternalFD):
 
 
 class FFmpegFD(ExternalFD):
-    SUPPORTED_PROTOCOLS = ('http', 'https', 'ftp', 'ftps', 'm3u8', 'm3u8_native', 'rtsp', 'rtmp', 'rtmp_ffmpeg', 'mms', 'http_dash_segments')
+    SUPPORTED_PROTOCOLS = ('http', 'https', 'ftp', 'ftps', 'm3u8', 'm3u8_native', 'rtmp', 'rtmp_ffmpeg', 'http_dash_segments')
     SUPPORTED_FEATURES = (Features.TO_STDOUT, Features.MULTIPLE_FORMATS)
 
     @classmethod
@@ -580,10 +602,11 @@ class FFmpegFD(ExternalFD):
                 args.extend(['-cookies', ''.join(
                     f'{cookie.name}={cookie.value}; path={cookie.path}; domain={cookie.domain};\r\n'
                     for cookie in cookies)])
-            if fmt.get('http_headers') and is_http:
+            http_headers = fmt.get('http_headers') or info_dict.get('http_headers')
+            if http_headers and is_http:
                 # Trailing \r\n after each HTTP header is important to prevent warning from ffmpeg:
                 # [http @ 00000000003d2fa0] No trailing CRLF found in HTTP header.
-                args.extend(['-headers', ''.join(f'{key}: {val}\r\n' for key, val in fmt['http_headers'].items())])
+                args.extend(['-headers', ''.join(f'{key}: {val}\r\n' for key, val in http_headers.items())])
 
             if start_time:
                 args += ['-ss', str(start_time)]
